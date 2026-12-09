@@ -1,0 +1,102 @@
+name: Validate pull request
+
+# The publish workflow is workflow_dispatch-only, so until BPMS-1148 nothing built
+# the image for a pull request. This builds both distributions and runs the repository's
+# own tests against the latest released engine, so a Dockerfile, script or base-image
+# change (Dependabot's included) is verified before it merges.
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate (${{ matrix.DISTRO }})
+    # GitHub-hosted on purpose: the tests bind the host ports 8080 and 8000, which two
+    # jobs on the shared self-hosted host would fight over, and a public repository gets
+    # hosted minutes for free. It also keeps pull requests from forks off the self-hosted pool.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        DISTRO: [run, tomcat]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      # test.sh calls the docker-compose command; the hosted image only guarantees the
+      # `docker compose` plugin.
+      - name: Provide the docker-compose command
+        run: |
+          if ! command -v docker-compose >/dev/null; then
+            printf '#!/bin/sh\nexec docker compose "$@"\n' | sudo tee /usr/local/bin/docker-compose >/dev/null
+            sudo chmod +x /usr/local/bin/docker-compose
+          fi
+          docker-compose version
+      # pipeline.sh caches layers in the GitHub Actions cache, which docker buildx only reaches
+      # through these variables. They are exported without being logged: the log of a
+      # public repository is public.
+      - name: Expose GitHub Runtime
+        uses: actions/github-script@v9
+        with:
+          script: |
+            Object.keys(process.env).forEach(function (key) {
+              if (key.startsWith('ACTIONS_') && !key.startsWith('ACTIONS_ID_TOKEN_')) {
+                core.exportVariable(key, process.env[key]);
+              }
+            });
+      - name: Resolve the engine version to validate against
+        id: engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh release view --repo EximeeBPMS/eximeebpms --json tagName --jq .tagName)"
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::The latest EximeeBPMS release tag '$tag' is not a final version."
+            exit 1
+          fi
+          echo "Validating against EximeeBPMS ${BASH_REMATCH[1]}"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: ./pipeline.sh
+        env:
+          DISTRO: ${{ matrix.DISTRO }}
+          SNAPSHOT: false
+          PLATFORM: amd64
+          VERSION: ${{ steps.engine.outputs.version }}
+      - name: Test
+        run: ./test.sh
+        working-directory: test
+        env:
+          DISTRO: ${{ matrix.DISTRO }}
+          PLATFORM: amd64
+          VERSION: ${{ steps.engine.outputs.version }}
+
+  # The check a ruleset requires (BPMS-1148). The matrix job names carry the distribution,
+  # so requiring them directly would tie the ruleset to the list of distributions; this job
+  # fails unless every matrix job passed, and a skipped or cancelled one counts as a failure.
+  build-required:
+    name: Build Required
+    needs: validate
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every distribution to have passed
+        env:
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+        run: |
+          if [[ "$VALIDATE_RESULT" != "success" ]]; then
+            echo "::error::Validation did not succeed (result: $VALIDATE_RESULT)."
+            exit 1
+          fi
+          echo "Both distributions built and passed their tests."
